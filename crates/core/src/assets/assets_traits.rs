@@ -1,6 +1,7 @@
 use super::assets_model::{
-    normalize_quote_ccy_code, Asset, AssetMetadata, AssetProfile, AssetSpec, EnsureAssetsResult,
-    InstrumentType, NewAsset, QuoteMode, UpdateAssetProfile,
+    normalize_quote_ccy_code, Asset, AssetMetadata, AssetProfile, AssetSpec,
+    CorrectOptionAssetRequest, CorrectOptionAssetResponse, EnsureAssetsResult, InstrumentType,
+    NewAsset, QuoteMode, UpdateAssetProfile,
 };
 use super::{AssetResolutionInput, AssetResolutionOutput};
 use crate::errors::Result;
@@ -23,6 +24,15 @@ pub trait AssetServiceTrait: Send + Sync {
         asset_id: &str,
         payload: UpdateAssetProfile,
     ) -> Result<Asset>;
+    async fn correct_option_asset(
+        &self,
+        _asset_id: &str,
+        _payload: CorrectOptionAssetRequest,
+    ) -> Result<CorrectOptionAssetResponse> {
+        Err(crate::Error::Asset(
+            "typed option correction is not supported by this asset service".to_string(),
+        ))
+    }
     /// Creates a new asset directly without network lookups.
     /// Used for alternative assets and other manually created assets.
     async fn create_asset(&self, new_asset: NewAsset) -> Result<Asset>;
@@ -180,6 +190,17 @@ pub trait AssetRepositoryTrait: Send + Sync {
     /// Creates multiple assets in a single transaction. All-or-nothing.
     async fn create_batch(&self, new_assets: Vec<NewAsset>) -> Result<Vec<Asset>>;
     async fn update_profile(&self, asset_id: &str, payload: UpdateAssetProfile) -> Result<Asset>;
+    async fn correct_option_asset(
+        &self,
+        _asset_id: &str,
+        _expected_hash: &str,
+        _underlying_asset_id: Option<&str>,
+        _corrected: Asset,
+    ) -> Result<CorrectOptionAssetResponse> {
+        Err(crate::Error::Asset(
+            "typed option correction is not supported by this asset repository".to_string(),
+        ))
+    }
     async fn update_quote_mode(&self, asset_id: &str, quote_mode: &str) -> Result<Asset>;
     fn get_by_id(&self, asset_id: &str) -> Result<Asset>;
     fn list(&self) -> Result<Vec<Asset>>;

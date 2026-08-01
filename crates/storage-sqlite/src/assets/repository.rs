@@ -5,7 +5,10 @@ use diesel::sqlite::SqliteConnection;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use wealthfolio_core::assets::{Asset, AssetRepositoryTrait, NewAsset, UpdateAssetProfile};
+use wealthfolio_core::assets::{
+    Asset, AssetCorrectionState, AssetRepositoryTrait, CorrectOptionAssetResponse, NewAsset,
+    UpdateAssetProfile,
+};
 use wealthfolio_core::{Error, Result};
 
 use super::model::{AssetDB, InsertableAssetDB};
@@ -282,6 +285,183 @@ impl AssetRepositoryTrait for AssetRepository {
     }
 
     /// Updates the quote mode of an asset (MARKET, MANUAL)
+    async fn correct_option_asset(
+        &self,
+        asset_id: &str,
+        expected_hash: &str,
+        underlying_asset_id: Option<&str>,
+        corrected: Asset,
+    ) -> Result<CorrectOptionAssetResponse> {
+        let asset_id = asset_id.to_string();
+        let expected_hash = expected_hash.to_lowercase();
+        let underlying_asset_id = underlying_asset_id.map(str::to_string);
+
+        self.writer
+            .exec_tx(move |tx| -> Result<CorrectOptionAssetResponse> {
+                let existing: AssetDB = assets::table
+                    .filter(assets::id.eq(&asset_id))
+                    .first(tx.conn())
+                    .map_err(|error| match error {
+                        diesel::result::Error::NotFound => {
+                            Error::OptionCorrectionNotFound(asset_id.clone())
+                        }
+                        other => Error::from(StorageError::from(other)),
+                    })?;
+                let before_asset = Asset::from(existing);
+                let before = AssetCorrectionState::from(&before_asset);
+                let before_hash = before.hash();
+                if before_hash != expected_hash {
+                    return Err(Error::OptionCorrectionConflict(format!(
+                        "stale asset correction for {asset_id}: expected {expected_hash}, found {before_hash}"
+                    )));
+                }
+
+                if corrected.id != asset_id || corrected.created_at != before.created_at {
+                    return Err(Error::OptionCorrectionConflict(
+                        "correction target does not belong to the guarded asset".to_string(),
+                    ));
+                }
+
+                if corrected.instrument_type
+                    == Some(wealthfolio_core::assets::InstrumentType::Option)
+                {
+                    let underlying_id = underlying_asset_id.as_deref().ok_or_else(|| {
+                        Error::OptionCorrectionConflict(
+                            "corrected option is missing guarded underlying identity".to_string(),
+                        )
+                    })?;
+                    let option: wealthfolio_core::assets::OptionSpec = corrected
+                        .metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.get("option"))
+                        .cloned()
+                        .ok_or_else(|| {
+                            Error::OptionCorrectionConflict(
+                                "corrected option is missing typed option metadata".to_string(),
+                            )
+                        })
+                        .and_then(|value| {
+                            serde_json::from_value(value).map_err(|err| {
+                                Error::OptionCorrectionConflict(format!(
+                                    "corrected option metadata is malformed: {err}"
+                                ))
+                            })
+                        })?;
+                    let symbol = corrected.instrument_symbol.as_deref().ok_or_else(|| {
+                        Error::OptionCorrectionConflict(
+                            "corrected option is missing instrument symbol".to_string(),
+                        )
+                    })?;
+                    let parsed = wealthfolio_core::utils::occ_symbol::parse_occ_symbol(symbol)
+                        .map_err(|err| {
+                            Error::OptionCorrectionConflict(format!(
+                                "corrected option symbol is malformed: {err}"
+                            ))
+                        })?;
+                    let underlying: AssetDB = assets::table
+                        .filter(assets::id.eq(underlying_id))
+                        .first(tx.conn())
+                        .map_err(|error| match error {
+                            diesel::result::Error::NotFound => {
+                                Error::OptionCorrectionNotFound(underlying_id.to_string())
+                            }
+                            other => Error::from(StorageError::from(other)),
+                        })?;
+                    let underlying = Asset::from(underlying);
+                    let underlying_symbol = underlying
+                        .instrument_symbol
+                        .as_deref()
+                        .or(underlying.display_code.as_deref())
+                        .map(str::trim)
+                        .map(str::to_uppercase);
+                    if underlying.id == asset_id
+                        || underlying.instrument_type
+                            != Some(wealthfolio_core::assets::InstrumentType::Equity)
+                        || !underlying.is_active
+                        || option.underlying_asset_id != underlying.id
+                        || option.multiplier != rust_decimal::Decimal::from(100)
+                        || option.occ_symbol.as_deref() != Some(symbol)
+                        || parsed.to_occ_symbol() != symbol
+                        || parsed.expiration != option.expiration
+                        || parsed.option_type.as_str() != option.right
+                        || parsed.strike_price != option.strike
+                        || underlying_symbol.as_deref() != Some(parsed.underlying.as_str())
+                    {
+                        return Err(Error::OptionCorrectionConflict(
+                            "option identity or underlying changed before correction".to_string(),
+                        ));
+                    }
+                    let collision = assets::table
+                        .filter(assets::id.ne(&asset_id))
+                        .filter(assets::instrument_type.eq("OPTION"))
+                        .filter(assets::instrument_symbol.eq(symbol))
+                        .select(assets::id)
+                        .first::<String>(tx.conn())
+                        .optional()
+                        .map_err(StorageError::from)?;
+                    if collision.is_some() {
+                        return Err(Error::OptionCorrectionConflict(
+                            "canonical option identity already belongs to another asset".to_string(),
+                        ));
+                    }
+                } else if underlying_asset_id.is_some() {
+                    return Err(Error::OptionCorrectionConflict(
+                        "non-option correction cannot carry an underlying identity".to_string(),
+                    ));
+                }
+
+                let metadata = corrected
+                    .metadata
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|err| Error::Unexpected(format!("serialize asset metadata: {err}")))?;
+                let provider_config = corrected
+                    .provider_config
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|err| Error::Unexpected(format!("serialize provider config: {err}")))?;
+
+                diesel::update(assets::table.filter(assets::id.eq(&asset_id)))
+                    .set((
+                        assets::kind.eq(corrected.kind.as_db_str()),
+                        assets::name.eq(&corrected.name),
+                        assets::display_code.eq(&corrected.display_code),
+                        assets::notes.eq(&corrected.notes),
+                        assets::metadata.eq(metadata),
+                        assets::is_active.eq(if corrected.is_active { 1 } else { 0 }),
+                        assets::quote_mode.eq(corrected.quote_mode.as_db_str()),
+                        assets::quote_ccy.eq(&corrected.quote_ccy),
+                        assets::instrument_type.eq(corrected
+                            .instrument_type
+                            .as_ref()
+                            .map(|value| value.as_db_str())),
+                        assets::instrument_symbol.eq(&corrected.instrument_symbol),
+                        assets::instrument_exchange_mic.eq(&corrected.instrument_exchange_mic),
+                        assets::provider_config.eq(provider_config),
+                        assets::created_at.eq(corrected.created_at.to_string()),
+                        assets::updated_at.eq(corrected.updated_at.to_string()),
+                    ))
+                    .execute(tx.conn())
+                    .map_err(StorageError::from)?;
+
+                let result: AssetDB = assets::table
+                    .filter(assets::id.eq(&asset_id))
+                    .first(tx.conn())
+                    .map_err(StorageError::from)?;
+                let after = AssetCorrectionState::from(&Asset::from(result));
+                let after_hash = after.hash();
+                Ok(CorrectOptionAssetResponse {
+                    before,
+                    before_hash,
+                    after,
+                    after_hash,
+                })
+            })
+            .await
+    }
+
     async fn update_quote_mode(&self, asset_id: &str, quote_mode: &str) -> Result<Asset> {
         let asset_id_owned = asset_id.to_string();
         let quote_mode_owned = quote_mode.to_string();
@@ -643,6 +823,218 @@ mod tests {
             .select(assets::is_active)
             .first(conn)
             .expect("asset active flag")
+    }
+
+    fn insert_equity_asset(conn: &mut SqliteConnection, asset_id: &str, symbol: &str) {
+        insert_asset(conn, asset_id);
+        diesel::update(assets::table.filter(assets::id.eq(asset_id)))
+            .set((
+                assets::instrument_type.eq("EQUITY"),
+                assets::instrument_symbol.eq(symbol),
+                assets::metadata.eq(r#"{"legacy":{"preserve":true}}"#),
+                assets::notes.eq("preserve notes"),
+                assets::provider_config.eq(r#"{"provider":"preserve"}"#),
+            ))
+            .execute(conn)
+            .expect("type equity asset");
+    }
+
+    #[tokio::test]
+    async fn option_correction_is_guarded_atomic_and_exactly_rollbackable() {
+        use rust_decimal::Decimal;
+        use wealthfolio_core::assets::{InstrumentType, OptionSpec};
+
+        let (pool, writer) = setup_db();
+        let repo = AssetRepository::new(pool.clone(), writer);
+        let mut conn = get_connection(&pool).expect("conn");
+        insert_equity_asset(&mut conn, "legacy-option", "TQQQ260814C45");
+        insert_equity_asset(&mut conn, "underlying", "TQQQ");
+        insert_equity_asset(&mut conn, "unrelated", "MSFT");
+        insert_account(&mut conn, "account-a", false);
+        insert_account(&mut conn, "account-b", false);
+        insert_activity(&mut conn, "activity-a", "account-a", "legacy-option");
+        insert_activity(&mut conn, "activity-b", "account-b", "unrelated");
+        insert_holdings_snapshot(
+            &mut conn,
+            "account-a",
+            "2026-08-01",
+            r#"{"legacy-option":{"quantity":"-10","marketPrice":"2.21"}}"#,
+        );
+        insert_holdings_snapshot(
+            &mut conn,
+            "account-b",
+            "2026-08-01",
+            r#"{"unrelated":{"quantity":"7","marketPrice":"410"}}"#,
+        );
+        let activities_before: Vec<(String, String, Option<String>, Option<String>)> =
+            activities::table
+                .select((
+                    activities::id,
+                    activities::account_id,
+                    activities::quantity,
+                    activities::unit_price,
+                ))
+                .order(activities::id)
+                .load(&mut conn)
+                .expect("read activities");
+        let snapshots_before: Vec<(String, String)> = crate::schema::holdings_snapshots::table
+            .select((
+                crate::schema::holdings_snapshots::id,
+                crate::schema::holdings_snapshots::positions,
+            ))
+            .order(crate::schema::holdings_snapshots::id)
+            .load(&mut conn)
+            .expect("read snapshots");
+        drop(conn);
+
+        let before_asset = repo.get_by_id("legacy-option").expect("legacy asset");
+        let before = AssetCorrectionState::from(&before_asset);
+        let before_hash = before.hash();
+        let mut corrected = before_asset.clone();
+        corrected.instrument_type = Some(InstrumentType::Option);
+        corrected.instrument_symbol = Some("TQQQ260814C00045000".to_string());
+        corrected.display_code = corrected.instrument_symbol.clone();
+        corrected.metadata = Some(serde_json::json!({
+            "legacy": {"preserve": true},
+            "option": OptionSpec {
+                underlying_asset_id: "underlying".to_string(),
+                expiration: chrono::NaiveDate::from_ymd_opt(2026, 8, 14).unwrap(),
+                right: "CALL".to_string(),
+                strike: Decimal::from(45),
+                multiplier: Decimal::from(100),
+                occ_symbol: Some("TQQQ260814C00045000".to_string()),
+            }
+        }));
+
+        let response = repo
+            .correct_option_asset("legacy-option", &before_hash, Some("underlying"), corrected)
+            .await
+            .expect("convert equity to option");
+        assert_eq!(response.before, before);
+        assert_eq!(response.before_hash, before_hash);
+        assert_eq!(response.after.instrument_type, Some(InstrumentType::Option));
+        assert_eq!(
+            response.after.metadata.as_ref().unwrap()["legacy"]["preserve"],
+            true
+        );
+        let after_bytes = String::from_utf8(response.after.canonical_bytes()).unwrap();
+        assert!(after_bytes.contains(
+            r#""multiplier":100,"occSymbol":"TQQQ260814C00045000","right":"CALL","strike":45"#
+        ));
+        assert_eq!(response.after_hash, response.after.hash());
+
+        let stale = repo
+            .correct_option_asset("legacy-option", &before_hash, None, before_asset.clone())
+            .await
+            .expect_err("stale expected hash must fail");
+        assert!(matches!(stale, Error::OptionCorrectionConflict(_)));
+
+        let rollback = repo
+            .correct_option_asset("legacy-option", &response.after_hash, None, before_asset)
+            .await
+            .expect("rollback option to exact equity state");
+        assert_eq!(rollback.after_hash, before_hash);
+        assert_eq!(rollback.after, before);
+
+        let mut conn = get_connection(&pool).expect("conn");
+        let activities_after: Vec<(String, String, Option<String>, Option<String>)> =
+            activities::table
+                .select((
+                    activities::id,
+                    activities::account_id,
+                    activities::quantity,
+                    activities::unit_price,
+                ))
+                .order(activities::id)
+                .load(&mut conn)
+                .expect("read activities after");
+        let snapshots_after: Vec<(String, String)> = crate::schema::holdings_snapshots::table
+            .select((
+                crate::schema::holdings_snapshots::id,
+                crate::schema::holdings_snapshots::positions,
+            ))
+            .order(crate::schema::holdings_snapshots::id)
+            .load(&mut conn)
+            .expect("read snapshots after");
+        assert_eq!(activities_after, activities_before);
+        assert_eq!(snapshots_after, snapshots_before);
+        assert_eq!(
+            repo.get_by_id("unrelated")
+                .unwrap()
+                .instrument_symbol
+                .as_deref(),
+            Some("MSFT")
+        );
+    }
+
+    #[tokio::test]
+    async fn option_correction_rechecks_underlying_and_identity_collision_in_transaction() {
+        use wealthfolio_core::assets::InstrumentType;
+
+        let (pool, writer) = setup_db();
+        let repo = AssetRepository::new(pool.clone(), writer);
+        let mut conn = get_connection(&pool).expect("conn");
+        insert_equity_asset(&mut conn, "legacy-option", "LEGACY");
+        insert_equity_asset(&mut conn, "underlying", "TQQQ");
+        insert_equity_asset(&mut conn, "existing-option", "OTHER");
+        diesel::update(assets::table.filter(assets::id.eq("existing-option")))
+            .set((
+                assets::instrument_type.eq("OPTION"),
+                assets::instrument_symbol.eq("TQQQ260814C00045000"),
+            ))
+            .execute(&mut conn)
+            .unwrap();
+        drop(conn);
+
+        let before = repo.get_by_id("legacy-option").unwrap();
+        let expected_hash = AssetCorrectionState::from(&before).hash();
+        let mut corrected = before.clone();
+        corrected.instrument_type = Some(InstrumentType::Option);
+        corrected.instrument_symbol = Some("TQQQ260814C00045000".to_string());
+
+        let collision = repo
+            .correct_option_asset(
+                "legacy-option",
+                &expected_hash,
+                Some("underlying"),
+                corrected.clone(),
+            )
+            .await
+            .expect_err("identity collision must fail");
+        assert!(matches!(collision, Error::OptionCorrectionConflict(_)));
+        assert_eq!(
+            AssetCorrectionState::from(&repo.get_by_id("legacy-option").unwrap()),
+            AssetCorrectionState::from(&before)
+        );
+
+        let mut conn = get_connection(&pool).unwrap();
+        diesel::update(assets::table.filter(assets::id.eq("existing-option")))
+            .set(assets::instrument_symbol.eq("DIFFERENT260814C00045000"))
+            .execute(&mut conn)
+            .unwrap();
+        diesel::update(assets::table.filter(assets::id.eq("underlying")))
+            .set(assets::is_active.eq(0))
+            .execute(&mut conn)
+            .unwrap();
+        drop(conn);
+
+        let changed_underlying = repo
+            .correct_option_asset(
+                "legacy-option",
+                &expected_hash,
+                Some("underlying"),
+                corrected,
+            )
+            .await
+            .expect_err("inactive underlying must fail atomically");
+        assert!(matches!(
+            changed_underlying,
+            Error::OptionCorrectionConflict(_)
+        ));
+        assert_eq!(
+            AssetCorrectionState::from(&repo.get_by_id("legacy-option").unwrap()),
+            AssetCorrectionState::from(&before)
+        );
     }
 
     #[tokio::test]

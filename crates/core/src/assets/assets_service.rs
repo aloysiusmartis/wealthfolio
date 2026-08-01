@@ -12,8 +12,9 @@ use futures::stream::{self, StreamExt};
 
 use super::assets_model::{
     canonicalize_market_identity, normalize_quote_ccy_code, resolve_import_quote_ccy_precedence,
-    resolve_quote_ccy_precedence, Asset, AssetKind, AssetProfile, AssetSpec, EnsureAssetsResult,
-    InstrumentType, NewAsset, QuoteCcyResolutionSource, QuoteMode, UpdateAssetProfile,
+    resolve_quote_ccy_precedence, Asset, AssetKind, AssetProfile, AssetSpec,
+    CorrectOptionAssetRequest, CorrectOptionAssetResponse, EnsureAssetsResult, InstrumentType,
+    NewAsset, OptionCorrectionTarget, QuoteCcyResolutionSource, QuoteMode, UpdateAssetProfile,
 };
 use super::assets_traits::{AssetRepositoryTrait, AssetServiceTrait};
 use super::auto_classification::{
@@ -1656,6 +1657,162 @@ impl AssetServiceTrait for AssetService {
             .emit(DomainEvent::assets_updated(vec![asset.id.clone()]));
 
         Ok(asset)
+    }
+
+    async fn correct_option_asset(
+        &self,
+        asset_id: &str,
+        payload: CorrectOptionAssetRequest,
+    ) -> Result<CorrectOptionAssetResponse> {
+        if payload.expected_hash.len() != 64
+            || !payload
+                .expected_hash
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(Error::OptionCorrectionInvalid(
+                "expectedHash must be a 64-character SHA-256 hex digest".to_string(),
+            ));
+        }
+
+        let current = self.asset_repository.get_by_id(asset_id).map_err(|error| {
+            if matches!(
+                error,
+                Error::Database(crate::errors::DatabaseError::NotFound(_))
+            ) {
+                Error::OptionCorrectionNotFound(asset_id.to_string())
+            } else {
+                error
+            }
+        })?;
+        let (corrected, underlying_asset_id) = match payload.target {
+            OptionCorrectionTarget::ConvertToOption { mut option } => {
+                if current.instrument_type != Some(InstrumentType::Equity) {
+                    return Err(Error::OptionCorrectionInvalid(
+                        "only an EQUITY asset can be converted to OPTION".to_string(),
+                    ));
+                }
+                if option.multiplier != rust_decimal::Decimal::from(100) {
+                    return Err(Error::OptionCorrectionInvalid(
+                        "option multiplier must be 100".to_string(),
+                    ));
+                }
+                if option.underlying_asset_id.trim().is_empty()
+                    || option.underlying_asset_id == asset_id
+                {
+                    return Err(Error::OptionCorrectionInvalid(
+                        "underlyingAssetId must reference a distinct asset".to_string(),
+                    ));
+                }
+                let underlying = self
+                    .asset_repository
+                    .get_by_id(option.underlying_asset_id.trim())
+                    .map_err(|error| {
+                        if matches!(
+                            error,
+                            Error::Database(crate::errors::DatabaseError::NotFound(_))
+                        ) {
+                            Error::OptionCorrectionNotFound(
+                                option.underlying_asset_id.trim().to_string(),
+                            )
+                        } else {
+                            error
+                        }
+                    })?;
+                let underlying_symbol = underlying
+                    .instrument_symbol
+                    .as_deref()
+                    .or(underlying.display_code.as_deref())
+                    .ok_or_else(|| {
+                        Error::OptionCorrectionInvalid(
+                            "underlying asset has no market symbol".to_string(),
+                        )
+                    })?;
+                let occ = option.occ_symbol.as_deref().ok_or_else(|| {
+                    Error::OptionCorrectionInvalid("option occSymbol is required".to_string())
+                })?;
+                let parsed = crate::utils::occ_symbol::parse_occ_symbol(occ).map_err(|err| {
+                    Error::OptionCorrectionInvalid(format!("invalid option occSymbol: {err}"))
+                })?;
+                let canonical_occ = parsed.to_occ_symbol();
+                if occ != canonical_occ
+                    || parsed.underlying != underlying_symbol.trim().to_uppercase()
+                    || parsed.expiration != option.expiration
+                    || parsed.option_type.as_str() != option.right.trim().to_uppercase()
+                    || parsed.strike_price != option.strike
+                {
+                    return Err(Error::OptionCorrectionInvalid(
+                        "occSymbol does not match underlying, expiration, right, and strike"
+                            .to_string(),
+                    ));
+                }
+
+                let underlying_id = underlying.id.clone();
+                option.underlying_asset_id = underlying_id.clone();
+                option.right = parsed.option_type.as_str().to_string();
+                option.occ_symbol = Some(canonical_occ);
+                let mut corrected = current.clone();
+                let canonical_occ = option.occ_symbol.clone().expect("validated OCC symbol");
+                corrected.instrument_type = Some(InstrumentType::Option);
+                corrected.instrument_symbol = Some(canonical_occ.clone());
+                corrected.display_code = Some(canonical_occ);
+                let mut metadata = corrected
+                    .metadata
+                    .take()
+                    .and_then(|value| value.as_object().cloned())
+                    .unwrap_or_default();
+                metadata.insert(
+                    "option".to_string(),
+                    serde_json::to_value(option).map_err(|err| {
+                        Error::Unexpected(format!("failed to serialize option correction: {err}"))
+                    })?,
+                );
+                corrected.metadata = Some(serde_json::Value::Object(metadata));
+                (corrected, Some(underlying_id))
+            }
+            OptionCorrectionTarget::Restore { state } => {
+                if state.id != asset_id || state.created_at != current.created_at {
+                    return Err(Error::OptionCorrectionInvalid(
+                        "restore state does not belong to this asset".to_string(),
+                    ));
+                }
+                (
+                    Asset {
+                        id: state.id,
+                        kind: state.kind,
+                        name: state.name,
+                        display_code: state.display_code,
+                        notes: state.notes,
+                        metadata: state.metadata,
+                        is_active: state.is_active,
+                        quote_mode: state.quote_mode,
+                        quote_ccy: state.quote_ccy,
+                        instrument_type: state.instrument_type,
+                        instrument_symbol: state.instrument_symbol,
+                        instrument_exchange_mic: state.instrument_exchange_mic,
+                        instrument_key: None,
+                        provider_config: state.provider_config,
+                        exchange_name: None,
+                        created_at: state.created_at,
+                        updated_at: state.updated_at,
+                    },
+                    None,
+                )
+            }
+        };
+
+        let response = self
+            .asset_repository
+            .correct_option_asset(
+                asset_id,
+                &payload.expected_hash,
+                underlying_asset_id.as_deref(),
+                corrected,
+            )
+            .await?;
+        self.event_sink
+            .emit(DomainEvent::assets_updated(vec![asset_id.to_string()]));
+        Ok(response)
     }
 
     /// Creates a new asset directly without network lookups.

@@ -27,6 +27,15 @@ pub enum Error {
     #[error("Asset operation failed: {0}")]
     Asset(String),
 
+    #[error("Option correction target not found: {0}")]
+    OptionCorrectionNotFound(String),
+
+    #[error("Invalid option correction: {0}")]
+    OptionCorrectionInvalid(String),
+
+    #[error("Option correction conflict: {0}")]
+    OptionCorrectionConflict(String),
+
     #[error("Constraint violation: {0}")]
     ConstraintViolation(String),
 

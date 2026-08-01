@@ -78,8 +78,28 @@ pub async fn readyz() -> &'static str {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(healthz, readyz, accounts::list_accounts, accounts::create_account, accounts::update_account, accounts::delete_account),
-    components(schemas(Account, NewAccount, AccountUpdate)),
+    paths(
+        healthz,
+        readyz,
+        accounts::list_accounts,
+        accounts::create_account,
+        accounts::update_account,
+        accounts::delete_account,
+        assets::correct_option_asset
+    ),
+    components(schemas(
+        Account,
+        NewAccount,
+        AccountUpdate,
+        assets::OptionSpecApi,
+        assets::AssetKindApi,
+        assets::QuoteModeApi,
+        assets::InstrumentTypeApi,
+        assets::AssetCorrectionStateApi,
+        assets::OptionCorrectionTargetApi,
+        assets::CorrectOptionAssetRequestApi,
+        assets::CorrectOptionAssetResponseApi
+    )),
     tags((name="wealthfolio"))
 )]
 pub struct ApiDoc;
@@ -263,4 +283,57 @@ pub fn app_router(state: Arc<AppState>, config: &Config) -> Router {
                 .on_request(DefaultOnRequest::new().level(Level::INFO))
                 .on_response(DefaultOnResponse::new().level(Level::INFO)),
         )
+}
+#[cfg(test)]
+mod openapi_tests {
+    use super::*;
+
+    #[test]
+    fn option_correction_contract_is_fully_typed() {
+        let document = serde_json::to_value(ApiDoc::openapi()).expect("serialize OpenAPI");
+        let operation = &document["paths"]["/api/v1/assets/{id}/option-correction"]["put"];
+        assert_eq!(operation["operationId"], "correctOptionAsset");
+        assert_eq!(
+            operation["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/CorrectOptionAssetRequestApi"
+        );
+        assert_eq!(
+            operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/CorrectOptionAssetResponseApi"
+        );
+        for status in ["400", "404", "409"] {
+            assert!(operation["responses"].get(status).is_some());
+        }
+
+        let schemas = &document["components"]["schemas"];
+        let request = &schemas["CorrectOptionAssetRequestApi"];
+        assert!(!request.is_null(), "schemas: {schemas}");
+        assert_eq!(
+            request["required"],
+            serde_json::json!(["expectedHash", "target"]),
+            "request schema: {request}"
+        );
+        let option = &schemas["OptionSpecApi"];
+        for field in [
+            "underlyingAssetId",
+            "expiration",
+            "right",
+            "strike",
+            "multiplier",
+            "occSymbol",
+        ] {
+            assert!(option["properties"].get(field).is_some(), "missing {field}");
+            assert!(option["required"]
+                .as_array()
+                .is_some_and(|required| required.iter().any(|value| value == field)));
+        }
+        let response = &schemas["CorrectOptionAssetResponseApi"];
+        for field in ["before", "beforeHash", "after", "afterHash"] {
+            assert!(
+                response["properties"].get(field).is_some(),
+                "missing {field}"
+            );
+        }
+        assert!(operation.to_string().find("additionalProperties").is_none());
+    }
 }

@@ -142,7 +142,7 @@ impl InstrumentType {
 }
 
 /// Option contract specification stored in Asset.metadata
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OptionSpec {
     pub underlying_asset_id: String,
@@ -829,6 +829,122 @@ impl From<ProviderProfile> for NewAsset {
     }
 }
 
+/// Canonical persisted asset state used for optimistic option corrections and rollback.
+/// Derived fields are intentionally excluded; every persisted profile field is included.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetCorrectionState {
+    pub id: String,
+    pub kind: AssetKind,
+    pub name: Option<String>,
+    pub display_code: Option<String>,
+    pub notes: Option<String>,
+    pub metadata: Option<Value>,
+    pub is_active: bool,
+    pub quote_mode: QuoteMode,
+    pub quote_ccy: String,
+    pub instrument_type: Option<InstrumentType>,
+    pub instrument_symbol: Option<String>,
+    pub instrument_exchange_mic: Option<String>,
+    pub provider_config: Option<Value>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+impl From<&Asset> for AssetCorrectionState {
+    fn from(asset: &Asset) -> Self {
+        Self {
+            id: asset.id.clone(),
+            kind: asset.kind.clone(),
+            name: asset.name.clone(),
+            display_code: asset.display_code.clone(),
+            notes: asset.notes.clone(),
+            metadata: asset.metadata.clone(),
+            is_active: asset.is_active,
+            quote_mode: asset.quote_mode,
+            quote_ccy: asset.quote_ccy.clone(),
+            instrument_type: asset.instrument_type.clone(),
+            instrument_symbol: asset.instrument_symbol.clone(),
+            instrument_exchange_mic: asset.instrument_exchange_mic.clone(),
+            provider_config: asset.provider_config.clone(),
+            created_at: asset.created_at,
+            updated_at: asset.updated_at,
+        }
+    }
+}
+
+/// Hashes are SHA-256 over the bytes returned by [`Self::canonical_bytes`].
+/// Canonical JSON recursively sorts object keys, preserves array order, and
+/// normalizes every exactly representable decimal JSON number to minimal
+/// fixed-point form. In particular, option strikes and multipliers serialize
+/// identically for equivalent inputs such as `100`, `100.0`, and `1e2`.
+impl AssetCorrectionState {
+    /// Returns the single canonical byte representation shared by correction
+    /// requests, responses, persistence preconditions, rollback, and manifests.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut value = serde_json::to_value(self).expect("asset correction state is serializable");
+        canonicalize_json(&mut value);
+        serde_json::to_vec(&value).expect("canonical asset state is serializable")
+    }
+
+    pub fn hash(&self) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(self.canonical_bytes()))
+    }
+}
+
+fn canonicalize_json(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for value in map.values_mut() {
+                canonicalize_json(value);
+            }
+            let mut entries = std::mem::take(map).into_iter().collect::<Vec<_>>();
+            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+            map.extend(entries);
+        }
+        Value::Array(values) => values.iter_mut().for_each(canonicalize_json),
+        Value::Number(number) => {
+            use std::str::FromStr;
+
+            let source = number.to_string();
+            let decimal = Decimal::from_str(&source)
+                .or_else(|_| Decimal::from_scientific(&source))
+                .ok();
+            if let Some(decimal) = decimal {
+                let normalized = decimal.normalize().to_string();
+                if let Ok(number) = serde_json::Number::from_str(&normalized) {
+                    *value = Value::Number(number);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+pub enum OptionCorrectionTarget {
+    ConvertToOption { option: OptionSpec },
+    Restore { state: AssetCorrectionState },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CorrectOptionAssetRequest {
+    pub expected_hash: String,
+    pub target: OptionCorrectionTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CorrectOptionAssetResponse {
+    pub before: AssetCorrectionState,
+    pub before_hash: String,
+    pub after: AssetCorrectionState,
+    pub after_hash: String,
+}
+
 /// Input model for updating an asset profile
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1127,6 +1243,108 @@ impl UpdateAssetProfile {
     /// Validates the asset profile update data
     pub fn validate(&self) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod correction_tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use serde_json::json;
+
+    fn state_with_metadata(metadata: Value) -> AssetCorrectionState {
+        AssetCorrectionState {
+            id: "asset-1".to_string(),
+            kind: AssetKind::Investment,
+            name: Some("Legacy option".to_string()),
+            display_code: Some("LEGACY".to_string()),
+            notes: Some("preserve".to_string()),
+            metadata: Some(metadata),
+            is_active: true,
+            quote_mode: QuoteMode::Market,
+            quote_ccy: "USD".to_string(),
+            instrument_type: Some(InstrumentType::Equity),
+            instrument_symbol: Some("LEGACY".to_string()),
+            instrument_exchange_mic: None,
+            provider_config: None,
+            created_at: NaiveDate::from_ymd_opt(2026, 8, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap(),
+            updated_at: NaiveDate::from_ymd_opt(2026, 8, 1)
+                .unwrap()
+                .and_hms_opt(1, 2, 3)
+                .unwrap(),
+        }
+    }
+
+    #[test]
+    fn correction_hash_is_deterministic_across_nested_object_key_order() {
+        let left = state_with_metadata(json!({
+            "z": {"second": 2, "first": 1},
+            "a": [{"y": true, "x": false}]
+        }));
+        let right = state_with_metadata(json!({
+            "a": [{"x": false, "y": true}],
+            "z": {"first": 1, "second": 2}
+        }));
+        assert_eq!(left.canonical_bytes(), right.canonical_bytes());
+        assert_eq!(left.hash(), right.hash());
+        assert_eq!(left.hash().len(), 64);
+    }
+
+    #[test]
+    fn correction_state_normalizes_equivalent_option_numbers_to_exact_bytes_and_hash() {
+        let variants = [
+            r#"{"option":{"underlyingAssetId":"underlying","expiration":"2026-08-14","right":"CALL","strike":45.1250,"multiplier":100,"occSymbol":"TQQQ260814C00045125"}}"#,
+            r#"{"option":{"multiplier":100.0,"strike":45.125000,"right":"CALL","expiration":"2026-08-14","underlyingAssetId":"underlying","occSymbol":"TQQQ260814C00045125"}}"#,
+            r#"{"option":{"strike":4.5125e1,"multiplier":1e2,"expiration":"2026-08-14","occSymbol":"TQQQ260814C00045125","right":"CALL","underlyingAssetId":"underlying"}}"#,
+        ];
+        let states = variants.map(|raw| {
+            state_with_metadata(serde_json::from_str(raw).expect("valid option metadata"))
+        });
+        let expected = r#"{"createdAt":"2026-08-01T00:00:00","displayCode":"LEGACY","id":"asset-1","instrumentExchangeMic":null,"instrumentSymbol":"LEGACY","instrumentType":"EQUITY","isActive":true,"kind":"INVESTMENT","metadata":{"option":{"expiration":"2026-08-14","multiplier":100,"occSymbol":"TQQQ260814C00045125","right":"CALL","strike":45.125,"underlyingAssetId":"underlying"}},"name":"Legacy option","notes":"preserve","providerConfig":null,"quoteCcy":"USD","quoteMode":"MARKET","updatedAt":"2026-08-01T01:02:03"}"#
+            .as_bytes();
+        let expected_hash = "427138187cb7d6f8df134dffd56d1d56dfe1a6e7c6f3a0d8065d150a80d1eab1";
+
+        for state in &states {
+            assert_eq!(state.canonical_bytes(), expected);
+            assert_eq!(state.hash(), expected_hash);
+        }
+    }
+
+    #[test]
+    fn typed_integer_and_fractional_strikes_have_stable_distinct_hashes() {
+        let integer = state_with_metadata(json!({
+            "option": OptionSpec {
+                underlying_asset_id: "underlying".to_string(),
+                expiration: NaiveDate::from_ymd_opt(2026, 8, 14).unwrap(),
+                right: "CALL".to_string(),
+                strike: Decimal::from(45),
+                multiplier: Decimal::from(100),
+                occ_symbol: Some("TQQQ260814C00045000".to_string()),
+            }
+        }));
+        let fractional = state_with_metadata(json!({
+            "option": OptionSpec {
+                underlying_asset_id: "underlying".to_string(),
+                expiration: NaiveDate::from_ymd_opt(2026, 8, 14).unwrap(),
+                right: "CALL".to_string(),
+                strike: "45.125".parse().unwrap(),
+                multiplier: Decimal::from(100),
+                occ_symbol: Some("TQQQ260814C00045125".to_string()),
+            }
+        }));
+
+        assert!(String::from_utf8(integer.canonical_bytes())
+            .unwrap()
+            .contains(
+                r#""multiplier":100,"occSymbol":"TQQQ260814C00045000","right":"CALL","strike":45"#
+            ));
+        assert!(String::from_utf8(fractional.canonical_bytes())
+            .unwrap()
+            .contains(r#""multiplier":100,"occSymbol":"TQQQ260814C00045125","right":"CALL","strike":45.125"#));
+        assert_ne!(integer.hash(), fractional.hash());
     }
 }
 

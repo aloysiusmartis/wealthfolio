@@ -40,6 +40,9 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, msg) = match &self {
             ApiError::Core(e) => match e {
+                CoreError::OptionCorrectionNotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
+                CoreError::OptionCorrectionInvalid(_) => (StatusCode::BAD_REQUEST, e.to_string()),
+                CoreError::OptionCorrectionConflict(_) => (StatusCode::CONFLICT, e.to_string()),
                 CoreError::ConstraintViolation(_) => (StatusCode::CONFLICT, e.to_string()),
                 CoreError::Validation(_) => (StatusCode::BAD_REQUEST, e.to_string()),
                 _ => (StatusCode::BAD_REQUEST, e.to_string()),
@@ -86,5 +89,32 @@ pub type ApiResult<T> = Result<T, ApiError>;
 impl From<ProviderApiError> for ApiError {
     fn from(err: ProviderApiError) -> Self {
         ApiError::BadRequest(err.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn option_correction_errors_have_distinct_http_statuses() {
+        let cases = [
+            (
+                CoreError::OptionCorrectionNotFound("missing".to_string()),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                CoreError::OptionCorrectionInvalid("malformed".to_string()),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                CoreError::OptionCorrectionConflict("stale".to_string()),
+                StatusCode::CONFLICT,
+            ),
+        ];
+
+        for (error, expected) in cases {
+            assert_eq!(ApiError::Core(error).into_response().status(), expected);
+        }
     }
 }

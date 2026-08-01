@@ -34,8 +34,9 @@ pub use asset_resolution::{AssetResolutionInput, AssetResolutionOutput};
 pub use assets_model::{
     build_asset_metadata, build_option_metadata, canonicalize_market_identity,
     normalize_quote_ccy_code, resolve_import_quote_ccy_precedence, resolve_quote_ccy_precedence,
-    Asset, AssetKind, AssetMetadata, AssetProfile, AssetSpec, BondSpec, Country,
-    EnsureAssetsResult, InstrumentId, InstrumentType, NewAsset, OptionSpec, ProviderProfile,
+    Asset, AssetCorrectionState, AssetKind, AssetMetadata, AssetProfile, AssetSpec, BondSpec,
+    CorrectOptionAssetRequest, CorrectOptionAssetResponse, Country, EnsureAssetsResult,
+    InstrumentId, InstrumentType, NewAsset, OptionCorrectionTarget, OptionSpec, ProviderProfile,
     QuoteCcyResolutionSource, QuoteMode, Sector, UpdateAssetProfile,
 };
 pub use assets_service::AssetService;
