@@ -1476,6 +1476,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_recalculate_holdings_snapshots_skips_holdings_accounts_with_activities() {
+        let base_currency_arc = Arc::new(RwLock::new("USD".to_string()));
+
+        let mut account_repo = MockAccountRepository::new();
+        let mut acc = create_test_account("holdings-acc", "USD", "Holdings Account");
+        acc.tracking_mode = crate::accounts::TrackingMode::Holdings;
+        account_repo.add_account(acc.clone());
+
+        let activity = create_test_activity(
+            "historical-buy",
+            &acc.id,
+            Some("AAPL"),
+            "BUY",
+            NaiveDate::from_ymd_opt(2025, 1, 10).unwrap(),
+            Some(dec!(10)),
+            Some(dec!(150)),
+            Some(dec!(1500)),
+            "USD",
+        );
+        let activity_repo = Arc::new(MockActivityRepositoryWithData::new(vec![activity]));
+        let snapshot_repo = Arc::new(MockSnapshotRepository::new());
+        let authoritative = create_blank_snapshot(&acc.id, "USD", "2025-01-15");
+        snapshot_repo.add_snapshots(vec![authoritative.clone()]);
+
+        let svc = SnapshotService::new(
+            base_currency_arc,
+            Arc::new(account_repo),
+            activity_repo,
+            snapshot_repo.clone(),
+            Arc::new(MockAssetRepository::new()),
+            Arc::new(MockFxService::new()),
+        );
+
+        let saved = svc
+            .recalculate_holdings_snapshots(
+                Some(std::slice::from_ref(&acc.id)),
+                SnapshotRecalcMode::IncrementalFromLast,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(saved, 0);
+        assert_eq!(
+            snapshot_repo
+                .get_snapshots_by_account(&acc.id, None, None)
+                .unwrap(),
+            vec![authoritative]
+        );
+    }
+
+    #[tokio::test]
     async fn test_recalculate_holdings_snapshots_surfaces_lot_sync_errors() {
         let base_currency_arc = Arc::new(RwLock::new("USD".to_string()));
 

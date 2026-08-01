@@ -717,6 +717,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn short_option_valuation_uses_positive_quote_signed_quantity_and_multiplier() {
+        let (_fx_service, market_data_service, valuation_service) = setup_test_env();
+
+        let latest_quote = create_quote("2024-01-10", dec!(2.21), "USD");
+        market_data_service.add_quote_pair("TQQQ260807C65", latest_quote, None);
+
+        let mut holding = create_holding(
+            "h-short-option",
+            HoldingType::Security,
+            "TQQQ260807C65",
+            dec!(-10),
+            "USD",
+            "USD",
+            Some(dec!(-15930)),
+            Some("TQQQ call"),
+        );
+        holding.contract_multiplier = dec!(100);
+        let mut holdings = vec![holding];
+
+        valuation_service
+            .calculate_holdings_live_valuation(&mut holdings)
+            .await
+            .unwrap();
+
+        assert_eq!(holdings[0].price, Some(dec!(2.21)));
+        assert_eq!(holdings[0].market_value.local, dec!(-2210));
+        assert_eq!(holdings[0].market_value.base, dec!(-2210));
+    }
+
+    #[tokio::test]
     async fn security_short_valuation_uses_absolute_basis_for_percentages() {
         let (_fx_service, market_data_service, valuation_service) = setup_test_env();
 

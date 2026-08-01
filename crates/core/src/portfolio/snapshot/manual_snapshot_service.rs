@@ -6,7 +6,9 @@ use log::debug;
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
-use crate::assets::{AssetKind, AssetMetadata, AssetServiceTrait, InstrumentType, QuoteMode};
+use crate::assets::{
+    Asset, AssetKind, AssetMetadata, AssetServiceTrait, InstrumentType, QuoteMode,
+};
 use crate::errors::Result;
 use crate::events::{DomainEvent, DomainEventSink, NoOpDomainEventSink};
 use crate::fx::FxServiceTrait;
@@ -63,6 +65,10 @@ pub struct ManualSnapshotService {
     snapshot_service: Arc<dyn SnapshotServiceTrait>,
     quote_service: Arc<dyn QuoteServiceTrait>,
     event_sink: Arc<dyn DomainEventSink>,
+}
+
+fn position_contract_multiplier(asset: &Asset) -> Decimal {
+    asset.contract_multiplier()
 }
 
 impl ManualSnapshotService {
@@ -200,7 +206,7 @@ impl ManualSnapshotService {
                 created_at: Utc::now(),
                 last_updated: Utc::now(),
                 is_alternative: false,
-                contract_multiplier: Decimal::ONE,
+                contract_multiplier: position_contract_multiplier(&asset),
             };
             positions.insert(asset.id, position);
         }
@@ -311,5 +317,56 @@ impl ManualSnapshotService {
                 debug!("Failed to create quote for asset {}: {}", asset_id, e);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use serde_json::json;
+
+    fn asset(
+        instrument_type: Option<InstrumentType>,
+        metadata: Option<serde_json::Value>,
+    ) -> Asset {
+        Asset {
+            instrument_type,
+            metadata,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn manual_position_uses_option_metadata_multiplier() {
+        let option = asset(
+            Some(InstrumentType::Option),
+            Some(json!({
+                "option": {
+                    "underlyingAssetId": "AAPL",
+                    "expiration": "2026-12-18",
+                    "right": "CALL",
+                    "strike": "200",
+                    "multiplier": "50",
+                    "occSymbol": "AAPL  261218C00200000"
+                }
+            })),
+        );
+
+        assert_eq!(position_contract_multiplier(&option), dec!(50));
+    }
+
+    #[test]
+    fn manual_position_defaults_standard_option_multiplier_to_one_hundred() {
+        let option = asset(Some(InstrumentType::Option), None);
+
+        assert_eq!(position_contract_multiplier(&option), dec!(100));
+    }
+
+    #[test]
+    fn manual_position_keeps_non_option_multiplier_at_one() {
+        let equity = asset(Some(InstrumentType::Equity), None);
+
+        assert_eq!(position_contract_multiplier(&equity), Decimal::ONE);
     }
 }
